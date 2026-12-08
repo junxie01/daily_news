@@ -21,6 +21,8 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
+    outputs:
+      news_sha: ${{ steps.commit_news.outputs.commit_long_sha || github.sha }}
 
     steps:
     - name: Checkout repository
@@ -68,6 +70,7 @@ jobs:
         python scripts/fetch_news.py
 
     - name: Commit and push changes
+      id: commit_news
       uses: EndBug/add-and-commit@v9
       with:
         message: "Update hot news $(date '+%Y-%m-%d')"
@@ -77,6 +80,13 @@ jobs:
   deploy:
     needs: update
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pages: write
+      id-token: write
+    env:
+      PAGES_ARTIFACT_NAME: github-pages-${{ github.run_attempt }}
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -84,15 +94,48 @@ jobs:
     steps:
     - name: Checkout
       uses: actions/checkout@v4
+      with:
+        ref: ${{ needs.update.outputs.news_sha }}
 
     - name: Setup Pages
       uses: actions/configure-pages@v5
 
     - name: Upload artifact
+      id: upload_pages
       uses: actions/upload-pages-artifact@v3
       with:
+        name: ${{ env.PAGES_ARTIFACT_NAME }}
         path: '.'
+
+    - name: Wait for Pages artifact
+      timeout-minutes: 1
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ARTIFACT_ID: ${{ steps.upload_pages.outputs.artifact_id }}
+      run: |
+        if [[ ! "$ARTIFACT_ID" =~ ^[0-9]+$ ]]; then
+          echo '::error::The Pages upload step did not return a valid artifact ID.'
+          exit 1
+        fi
+
+        artifact_url="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$PAGES_ARTIFACT_NAME"
+        for attempt in {1..6}; do
+          sleep 3
+          if curl --fail --silent --show-error --max-time 5 \
+            --header "Authorization: Bearer $GH_TOKEN" "$artifact_url" |
+            jq -e --arg id "$ARTIFACT_ID" --arg name "$PAGES_ARTIFACT_NAME" \
+              'any(.artifacts[]; (.id | tostring) == $id and .name == $name and .expired == false)' >/dev/null; then
+            echo "Pages artifact $ARTIFACT_ID is visible."
+            exit 0
+          fi
+          echo "Pages artifact $ARTIFACT_ID is not visible yet (attempt $attempt/6)."
+        done
+        echo "::error::Pages artifact $ARTIFACT_ID did not become visible for run $GITHUB_RUN_ID."
+        exit 1
 
     - name: Deploy to GitHub Pages
       id: deployment
       uses: actions/deploy-pages@v4
+      with:
+        artifact_name: ${{ env.PAGES_ARTIFACT_NAME }}
